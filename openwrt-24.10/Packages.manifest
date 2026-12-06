@@ -1,0 +1,88 @@
+Package: lucidwrt-auth
+Version: 0.9.50-r1
+Depends: libc, python3, python3-cryptography, rpcd
+Source: /src/feed/lucidwrt-auth
+SourceName: lucidwrt-auth
+License: GPL-2.0-only Apache-2.0 MPL-2.0
+Section: admin
+SourceDateEpoch: 1796595765
+Maintainer: Isaac Cajiao Valle
+Architecture: all
+Installed-Size: 839680
+Filename: lucidwrt-auth_0.9.50-r1_all.ipk
+Size: 187721
+SHA256sum: f13c9649ded945dd0d0429779de605dc8233ff2d382ff4d42a90505fea8e1c79
+Description:  LucidWRT authenticator and passkey login
+
+Package: lucidwrt-feed
+Version: 0.9.50-r1
+Depends: libc
+Source: /src/feed/lucidwrt-feed
+SourceName: lucidwrt-feed
+License: GPL-2.0-only
+Section: admin
+SourceDateEpoch: 1796595765
+Maintainer: Isaac Cajiao Valle
+Architecture: all
+Installed-Size: 20480
+Filename: lucidwrt-feed_0.9.50-r1_all.ipk
+Size: 3652
+SHA256sum: 57e721f60387899a7ee41ed5a8aba0d0088ed9e3590fa94a0c8643ebd29a137b
+Description:  Trusts the LucidWRT signing key and configures the private LucidWRT package
+ repository from the access token in /etc/lucidwrt/repo-token, so
+ `opkg upgrade` / `apk upgrade` keep LucidWRT current. See `lucidwrt-feed`.
+
+Package: lucidwrt-rpcd
+Version: 0.9.50-r1
+Depends: libc, rpcd, rpcd-mod-ucode, ucode-mod-uci, ucode-mod-ubus, ucode-mod-fs, ucode-mod-uloop, ucode-mod-digest, ucode-mod-socket, ucode-mod-rtnl, ucode-mod-resolv, iwinfo, ethtool
+Source: /src/feed/lucidwrt-rpcd
+SourceName: lucidwrt-rpcd
+License: GPL-2.0-only
+Section: admin
+SourceDateEpoch: 1796595765
+Maintainer: Isaac Cajiao Valle
+Architecture: all
+Installed-Size: 2908160
+Filename: lucidwrt-rpcd_0.9.50-r1_all.ipk
+Size: 744824
+SHA256sum: 142879186fbcac228aeb70df46587c6648f0015ef8bdc1fdb3cf56d7d104bf05
+Description:  Exposes the `lucidwrt` ubus object used by the LucidWRT web interface:
+ router/AP mode, VLAN networks, Wi-Fi, clients and safe apply with rollback.
+ Optional extras it can use when installed: iw (channel analyzer), a full wpad
+ build (WPA-Enterprise, WPS), hostapd-utils (WPS),
+ cloudflared (remote access through a Cloudflare Tunnel).
+
+Package: lucidwrt-ui
+Version: 0.9.50-r1
+Depends: lucidwrt-auth (>=0.9.50-r1), lucidwrt-rpcd (>=0.9.50-r1), libc, acme-acmesh-dnsapi, lucidwrt-auth, lucidwrt-rpcd, uhttpd, uhttpd-mod-ubus, cgi-io, px5g-mbedtls, libustream-mbedtls, umdns
+Source: /src/feed/lucidwrt-ui
+SourceName: lucidwrt-ui
+License: GPL-2.0-only
+Section: admin
+SourceDateEpoch: 1796595765
+Maintainer: Isaac Cajiao Valle
+Architecture: all
+Installed-Size: 1515520
+Filename: lucidwrt-ui_0.9.50-r1_all.ipk
+Size: 622555
+SHA256sum: 5a7b80738d1d858832e07f32d304d1d4f68a1590be6deffede9b7cc44366e757
+Description:  A modern web interface for OpenWrt, served at /lucidwrt/. LuCI, if installed,
+ stays available at /cgi-bin/luci.
+
+Package: lucidwrt
+Version: 0.9.50-r1
+Depends: libc, lucidwrt-ui, lucidwrt-feed
+Source: /src/feed/lucidwrt
+SourceName: lucidwrt
+License: GPL-2.0-only
+Section: admin
+SourceDateEpoch: 1796595765
+Maintainer: Isaac Cajiao Valle
+Architecture: all
+Installed-Size: 10240
+Filename: lucidwrt_0.9.50-r1_all.ipk
+Size: 968
+SHA256sum: 3f68f6c65c07c82eb50452ef05f899bc52f230e7eaf7bc675c8699f817d61b03
+Description:  Installs the LucidWRT web interface, its backend, and the LucidWRT package
+ feed so future updates arrive through opkg/apk.
+

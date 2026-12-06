@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "architecture": "x86_64",
+  "packages": {
+    "lucidwrt": "0.9.50-r1",
+    "lucidwrt-auth": "0.9.50-r1",
+    "lucidwrt-feed": "0.9.50-r1",
+    "lucidwrt-rpcd": "0.9.50-r1",
+    "lucidwrt-ui": "0.9.50-r1"
+  }
+}

@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LucidWRT Firmware Selector</title>
+    <meta name="description" content="Build OpenWrt firmware for your router that installs LucidWRT on first boot." />
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="index.css?v=0.9.50-r1" />
+    <link rel="stylesheet" href="lucidwrt.css?v=0.9.50-r1" />
+    <script src="config.js?v=0.9.50-r1"></script>
+    <script type="module" src="js/main.js?v=0.9.50-r1"></script>
+  </head>
+  <body>
+    <!-- header across the whole page -->
+    <header>
+      <div>
+        <a href="./" class="brand" title="LucidWRT Firmware Selector">
+          <img src="icon.svg" width="36" height="36" alt="" />
+          <span>LucidWRT <small>Firmware Selector</small></span>
+        </a>
+      </div>
+    </header>
+
+    <div id="alert" class="hide"></div>
+
+    <div class="container">
+      <div>
+        <h2>OpenWrt with LucidWRT for your router</h2>
+        <p>
+          Type the name or model of your router and pick an OpenWrt release.
+          This page builds official OpenWrt firmware with a first-boot script:
+          once the router is online, LucidWRT installs itself in about a minute.
+          Choose the admin password and Wi-Fi settings below, then build.
+        </p>
+
+        <!-- Model name and Build dropdown -->
+        <div id="models-autocomplete" class="autocomplete">
+          <input
+            id="models"
+            type="text"
+            class="tr-model"
+            placeholder="Model"
+            spellcheck="false"
+            autocapitalize="off"
+            autofocus
+          />
+          <select id="versions" size="1" aria-label="Version"></select>
+        </div>
+
+        <div id="notfound" class="hide">
+          <h3 class="tr-not-found">No model found!</h3>
+        </div>
+
+        <div id="images" class="hide">
+          <!-- static information about the selected build -->
+          <div>
+            <h3 id="build-title" class="tr-version-build">About this build</h3>
+            <div class="row">
+              <div class="col1 tr-model">Model</div>
+              <div class="col2" id="image-model"></div>
+            </div>
+            <div class="row">
+              <div class="col1 tr-target">Target</div>
+              <div class="col2" id="image-target"></div>
+            </div>
+            <div class="row">
+              <div class="col1 tr-version">Version</div>
+              <div class="col2">
+                <span id="image-version"></span> (<span id="image-code"></span>)
+              </div>
+            </div>
+            <div class="row">
+              <div class="col1 tr-date">Date</div>
+              <div class="col2" id="image-date"></div>
+            </div>
+            <div class="row">
+              <div class="col1 tr-links">Links</div>
+              <div class="col2">
+                <a id="image-folder" href="#" aria-label="Target folder"></a>
+                <a id="image-info" href="#" aria-label="Device information"></a>
+                <a
+                  id="image-link"
+                  href="#"
+                  aria-label="Direct link to selection"
+                ></a>
+              </div>
+            </div>
+            <div class="row">
+              <div id="asu" class="hide lucid-setup">
+                <h3>Set up LucidWRT</h3>
+                <form id="lucid-form" autocomplete="off" novalidate>
+                  <div class="lucid-grid">
+                    <label for="lucid-password">Admin password <em>(required)</em></label>
+                    <div>
+                      <input id="lucid-password" type="password" autocomplete="new-password" />
+                      <label class="lucid-inline"><input id="lucid-password-show" type="checkbox" /> Show</label>
+                      <div class="lucid-hint">For SSH and the web interface; you sign in as <code>root</code>.</div>
+                    </div>
+
+                    <label for="lucid-hostname">Router name</label>
+                    <div>
+                      <input id="lucid-hostname" type="text" value="lucidwrt" spellcheck="false" autocapitalize="off" />
+                      <div class="lucid-hint">Reach it at <code>http://<span id="lucid-hostname-echo">lucidwrt</span>/</code> or <code>http://192.168.1.1/</code>.</div>
+                    </div>
+
+                    <label for="lucid-ssid">Wi-Fi name</label>
+                    <div><input id="lucid-ssid" type="text" value="LucidWRT" spellcheck="false" autocapitalize="off" /></div>
+
+                    <label for="lucid-key">Wi-Fi password</label>
+                    <div>
+                      <input id="lucid-key" type="text" value="" placeholder="8 to 63 characters" spellcheck="false" autocapitalize="off" />
+                      <div class="lucid-hint">Leave empty to keep Wi-Fi off.</div>
+                    </div>
+
+                    <span>Wi-Fi bands</span>
+                    <div>
+                      <label class="lucid-inline"><input type="checkbox" name="lucid-band" value="2g" checked /> 2.4 GHz</label>
+                      <label class="lucid-inline"><input type="checkbox" name="lucid-band" value="5g" /> 5 GHz</label>
+                      <label class="lucid-inline"><input type="checkbox" name="lucid-band" value="6g" /> 6 GHz</label>
+                      <div class="lucid-hint">Radios that are not selected get the same network but stay off.</div>
+                    </div>
+
+                    <label for="lucid-country">Wi-Fi country</label>
+                    <div>
+                      <input id="lucid-country" type="text" maxlength="2" placeholder="e.g. ES" spellcheck="false" autocapitalize="characters" />
+                      <div class="lucid-hint">Two-letter code. Without one, 5 GHz may not start.</div>
+                    </div>
+
+                    <span>Packages</span>
+                    <div>
+                      <label class="lucid-check"><input id="lucid-wpad" type="checkbox" checked /> Full Wi-Fi daemon (<code>wpad-mbedtls</code>): WPA-Enterprise, WPS and 802.11v. Untick on routers with little flash.</label>
+                      <label class="lucid-check"><input id="lucid-luci" type="checkbox" /> Also keep LuCI, the standard OpenWrt interface (at <code>/cgi-bin/luci</code>)</label>
+                    </div>
+                  </div>
+                  <div id="lucid-errors" class="hide" role="alert"></div>
+                </form>
+
+                <a href="#" id="asu-request-build" class="custom-link">
+                  <span></span><span>Build firmware</span>
+                </a>
+
+                <div id="asu-buildstatus" class="hide">
+                  <span></span>
+                  <div id="asu-log" class="hide">
+                    <details>
+                      <summary>
+                        <code>STDERR</code>
+                      </summary>
+                      <pre id="asu-stderr"></pre>
+                    </details>
+                    <details>
+                      <summary>
+                        <code>STDOUT</code>
+                      </summary>
+                      <pre id="asu-stdout"></pre>
+                    </details>
+                  </div>
+                </div>
+
+                <details id="lucid-advanced">
+                  <summary>Advanced: installed packages and first-boot script</summary>
+                  <div>
+                    <h4 id="asu-packages-label">Installed packages</h4>
+                    <textarea
+                      rows="8"
+                      id="asu-packages"
+                      aria-labelledby="asu-packages-label"
+                      autocomplete="off"
+                      spellcheck="false"
+                      autocapitalize="off"
+                    ></textarea>
+                  </div>
+                  <h4 id="uci-defaults-label">First-boot script (uci-defaults)</h4>
+                  <p id="lucid-script-edited" class="lucid-hint hide">
+                    You edited the script, so the form above no longer changes it.
+                    <a href="#" id="lucid-script-reset">Regenerate it from the form</a>
+                  </p>
+                  <div id="uci-defaults-group">
+                    <textarea
+                      rows="16"
+                      id="uci-defaults-content"
+                      aria-labelledby="uci-defaults-label"
+                      autocomplete="off"
+                      spellcheck="false"
+                      autocapitalize="off"
+                    ></textarea>
+                  </div>
+                </details>
+
+                <p class="lucid-hint">
+                  Images are built by the OpenWrt build server (sysupgrade.openwrt.org) and usually take one to three minutes.
+                  The image contains your passwords in clear text: don't share the file.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div id="lucid-downloads-pending" class="lucid-hint">Your download links appear here after the build.</div>
+
+          <div id="lucid-downloads" class="hide">
+          <div id="downloads1">
+            <h3>Download your firmware</h3>
+            <!-- table of rows of download button and help text -->
+            <table id="download-table1"></table>
+          </div>
+
+          <div id="downloads2" style="display: none">
+            <h3>Download your firmware</h3>
+            <!-- list of downloads buttons, only one help text is displayed -->
+            <div id="download-links2"></div>
+            <div id="download-extras2"></div>
+          </div>
+          </div>
+        </div>
+
+        <div id="footer">
+          <span><a href="https://github.com/ICV2-Software/lucidwrt-packages">LucidWRT</a></span>
+          |
+          <span><a href="https://github.com/ICV2-Software/lucidwrt-packages/blob/main/README.md">Install guide</a></span>
+          |
+          <span>Based on the <a href="https://github.com/openwrt/firmware-selector-openwrt-org/">OpenWrt Firmware Selector</a> <span id="ofs-version">0.0.0</span></span>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>
