@@ -1,0 +1,68 @@
+Package: lucidwrt-auth
+Version: 0.9.52-r1
+Depends: libc, python3, python3-cryptography, rpcd
+License: GPL-2.0-only Apache-2.0 MPL-2.0
+Section: admin
+Architecture: all
+Installed-Size: 839680
+Filename: lucidwrt-auth_0.9.52-r1_all.ipk
+Size: 187633
+SHA256sum: 061af94843ad3a36d5874e26e81e7f6900f896a404005e16422fc9fd568a6660
+Description:  LucidWRT authenticator and passkey login
+
+Package: lucidwrt-feed
+Version: 0.9.52-r1
+Depends: libc
+License: GPL-2.0-only
+Section: admin
+Architecture: all
+Installed-Size: 20480
+Filename: lucidwrt-feed_0.9.52-r1_all.ipk
+Size: 3653
+SHA256sum: f4acbf7e81ea2618e6d7326fb864500a633261db8d22e53030b052a6fc55cd62
+Description:  Trusts the LucidWRT signing key and configures the private LucidWRT package
+ repository from the access token in /etc/lucidwrt/repo-token, so
+ `opkg upgrade` / `apk upgrade` keep LucidWRT current. See `lucidwrt-feed`.
+
+Package: lucidwrt-rpcd
+Version: 0.9.52-r1
+Depends: libc, rpcd, rpcd-mod-ucode, ucode-mod-uci, ucode-mod-ubus, ucode-mod-fs, ucode-mod-uloop, ucode-mod-digest, ucode-mod-socket, ucode-mod-rtnl, ucode-mod-resolv, iwinfo, ethtool
+License: GPL-2.0-only
+Section: admin
+Architecture: all
+Installed-Size: 2918400
+Filename: lucidwrt-rpcd_0.9.52-r1_all.ipk
+Size: 747996
+SHA256sum: 0756898a2e1a207a1db90c3a175e153d40313ef110c267c540b8f470fb3116dc
+Description:  Exposes the `lucidwrt` ubus object used by the LucidWRT web interface:
+ router/AP mode, VLAN networks, Wi-Fi, clients and safe apply with rollback.
+ Optional extras it can use when installed: iw (channel analyzer), a full wpad
+ build (WPA-Enterprise, WPS), hostapd-utils (WPS),
+ cloudflared (remote access through a Cloudflare Tunnel).
+
+Package: lucidwrt-ui
+Version: 0.9.52-r1
+Depends: lucidwrt-auth (>=0.9.52-r1), lucidwrt-rpcd (>=0.9.52-r1), libc, acme-acmesh-dnsapi, lucidwrt-auth, lucidwrt-rpcd, uhttpd, uhttpd-mod-ubus, cgi-io, px5g-mbedtls, libustream-mbedtls, umdns
+License: GPL-2.0-only
+Section: admin
+Architecture: all
+Installed-Size: 1515520
+Filename: lucidwrt-ui_0.9.52-r1_all.ipk
+Size: 622558
+SHA256sum: 8440bab47af8462a6d5288ba851487743d4f95d922e3f6c1cafa0c1a7a942c1c
+Description:  A modern web interface for OpenWrt, served at /lucidwrt/. LuCI, if installed,
+ stays available at /cgi-bin/luci.
+
+Package: lucidwrt
+Version: 0.9.52-r1
+Depends: libc, lucidwrt-ui, lucidwrt-feed
+License: GPL-2.0-only
+Section: admin
+Architecture: all
+Installed-Size: 10240
+Filename: lucidwrt_0.9.52-r1_all.ipk
+Size: 969
+SHA256sum: e6a3abc6831fd28901bcea069f56803d459774c19aa45727d25a079f6cd399fb
+Description:  Installs the LucidWRT web interface, its backend, and the LucidWRT package
+ feed so future updates arrive through opkg/apk.
+

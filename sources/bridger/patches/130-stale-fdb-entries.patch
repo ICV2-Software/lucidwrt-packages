@@ -1,0 +1,27 @@
+Take stale FDB entries from the kernel into account
+
+A dump at start or after a netlink overrun left out entries reported as
+NUD_STALE, and a resync even deleted them when they were known. The kernel
+does not announce such an entry when it is used again, so that station's
+flows were not offloaded until it moved or the entry expired.
+
+diff --git a/nl.c b/nl.c
+index fb44edc..0382659 100644
+--- a/nl.c
++++ b/nl.c
+@@ -353,9 +353,12 @@ handle_neigh(struct nlmsghdr *nh, bool add)
+ 	if (r->ndm_family != AF_BRIDGE)
+ 		return;
+ 
+-	if (add && r->ndm_state == NUD_STALE)
+-		return;
+-
++	/*
++	 * NUD_STALE entries count too: the bridge forwards by them until it
++	 * deletes them. They are common in a dump, since a topology change
++	 * cuts the ageing time to the forward delay, and the kernel reports
++	 * no change when such an entry is used again.
++	 */
+ 	nlmsg_parse(nh, sizeof(struct ndmsg), tb, NDA_MAX, NULL);
+ 	if (!tb[NDA_LLADDR])
+ 		return;

@@ -1,0 +1,29 @@
+diff --git a/flow.c b/flow.c
+index a7cea8c..b90109c 100644
+--- a/flow.c
++++ b/flow.c
+@@ -261,8 +261,6 @@ bridger_flow_update_cb(struct uloop_timeout *timeout)
+ 	struct fdb_entry *f;
+ 	struct device *dev;
+ 
+-	device_reset_offload_update();
+-
+ 	avl_for_each_element(&devices, dev, node) {
+ 		if (!dev->br)
+ 			continue;
+@@ -274,7 +272,14 @@ bridger_flow_update_cb(struct uloop_timeout *timeout)
+ 	avl_for_each_element_safe(&flows, flow, node, tmp) {
+ 		avl_delete(&sorted_flows, &flow->sort_node);
+ 		bridger_bpf_flow_update(flow);
+-		bridger_nl_flow_offload_update(flow);
++		/*
++		 * Hardware counters are not read. Reading them makes OpenWrt's
++		 * mtk_ppe (6.12 and 6.18, patch 736-03) drop the whole rule when
++		 * one of its connections has expired: later connections are not
++		 * offloaded and those still bound can no longer be cleared, not
++		 * even when the client moves. A flow that is entirely in hardware
++		 * therefore looks idle and is offloaded anew every 30 seconds.
++		 */
+ 		bridger_ewma(&flow->avg_packets, flow->cur_packets);
+ 		avl_insert(&sorted_flows, &flow->sort_node);
+ 

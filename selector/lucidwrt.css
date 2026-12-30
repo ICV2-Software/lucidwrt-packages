@@ -1,0 +1,124 @@
+/* LucidWRT additions on top of index.css */
+header {
+  background: linear-gradient(90deg, #0e7490, #1597b4) !important;
+  color: #fff;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.6em;
+  color: #fff;
+  text-decoration: none;
+  font-size: 1.3em;
+  font-weight: 600;
+}
+.brand small {
+  font-weight: 400;
+  opacity: 0.85;
+  font-size: 0.75em;
+}
+
+.lucid-setup {
+  width: 100%;
+}
+.lucid-setup h3 {
+  margin-bottom: 0.4em;
+}
+.lucid-grid {
+  display: grid;
+  grid-template-columns: minmax(9em, max-content) 1fr;
+  gap: 0.9em 1.2em;
+  align-items: baseline;
+}
+.lucid-grid > label,
+.lucid-grid > span {
+  font-weight: 600;
+}
+.lucid-grid em {
+  font-weight: 400;
+  font-style: normal;
+  opacity: 0.7;
+}
+.lucid-grid input[type="text"],
+.lucid-grid input[type="password"] {
+  font: inherit;
+  padding: 0.45em 0.6em;
+  border: 1px solid #b8c4c9;
+  border-radius: 0.3em;
+  width: min(22em, 100%);
+  box-sizing: border-box;
+  background: transparent;
+  color: inherit;
+}
+.lucid-grid input:focus {
+  outline: 2px solid #0e7490;
+  outline-offset: 1px;
+}
+#lucid-country {
+  width: 5em !important;
+  text-transform: uppercase;
+}
+.lucid-inline {
+  margin-right: 1.2em;
+  white-space: nowrap;
+}
+.lucid-check {
+  display: block;
+  margin-bottom: 0.4em;
+}
+.lucid-hint {
+  font-size: 0.9em;
+  opacity: 0.75;
+  margin-top: 0.3em;
+}
+#lucid-errors {
+  margin-top: 1em;
+}
+#lucid-errors p {
+  margin: 0.3em 0;
+  padding: 0.5em 0.8em;
+  border-radius: 0.3em;
+}
+.lucid-error {
+  background-color: #f8d7da;
+}
+.lucid-warning {
+  background-color: #fff3cd;
+}
+#asu-request-build {
+  margin: 1.2em 0 0.6em;
+}
+#lucid-advanced {
+  margin: 1em 0;
+}
+#lucid-advanced summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+#lucid-downloads-pending {
+  margin: 1em 0;
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .lucid-grid {
+    grid-template-columns: 1fr;
+    gap: 0.3em;
+  }
+  .lucid-grid > label,
+  .lucid-grid > span {
+    margin-top: 0.7em;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  .lucid-grid input[type="text"],
+  .lucid-grid input[type="password"] {
+    border-color: #555;
+  }
+  .lucid-error {
+    background-color: #601b21;
+  }
+  .lucid-warning {
+    background-color: #5a4a12;
+  }
+}

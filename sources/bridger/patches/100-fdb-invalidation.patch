@@ -1,0 +1,1329 @@
+diff --git a/bpf.c b/bpf.c
+index c06e713..68f341c 100644
+--- a/bpf.c
++++ b/bpf.c
+@@ -5,6 +5,7 @@
+ #include <sys/resource.h>
+ #include <sys/stat.h>
+ #include <arpa/inet.h>
++#include <errno.h>
+ #include <glob.h>
+ #include <unistd.h>
+ 
+@@ -35,14 +36,18 @@ static void bridger_init_env(void)
+ 	setrlimit(RLIMIT_MEMLOCK, &limit);
+ }
+ 
+-void bridger_bpf_flow_upload(struct bridger_flow *flow)
++int bridger_bpf_flow_upload(struct bridger_flow *flow)
+ {
+ 	struct bridger_offload_flow val;
+ 
+ 	if (bpf_map_lookup_elem(map_offload, &flow->key, &val) == 0)
+ 		flow->offload.packets = val.packets;
+ 
+-	bpf_map_update_elem(map_offload, &flow->key, &flow->offload, BPF_ANY);
++	/* normalise legacy (-1 + errno) and strict (-errno) libbpf returns */
++	if (bpf_map_update_elem(map_offload, &flow->key, &flow->offload, BPF_ANY))
++		return -errno;
++
++	return 0;
+ }
+ 
+ void bridger_bpf_flow_update(struct bridger_flow *flow)
+@@ -51,8 +56,7 @@ void bridger_bpf_flow_update(struct bridger_flow *flow)
+ 
+ 	bpf_map_lookup_elem(map_offload, &flow->key, &flow->offload);
+ 
+-	flow->cur_packets = flow->offload.packets - prev_packets;
+-	bridger_ewma(&flow->avg_packets, flow->cur_packets);
++	flow->cur_packets += flow->offload.packets - prev_packets;
+ }
+ 
+ void bridger_bpf_flow_delete(struct bridger_flow *flow)
+@@ -60,6 +64,46 @@ void bridger_bpf_flow_delete(struct bridger_flow *flow)
+ 	bpf_map_delete_elem(map_offload, &flow->key);
+ }
+ 
++/*
++ * Snapshot keys before deleting: a deleted iterator key restarts a hash-map
++ * walk. Bound the walk since the dataplane can change the map.
++ */
++static unsigned int
++bridger_bpf_pending_keys(struct bridger_flow_key *keys, unsigned int max_keys)
++{
++	const struct bridger_flow_key *prev = NULL;
++	unsigned int i;
++
++	for (i = 0; i < max_keys; i++) {
++		if (bpf_map_get_next_key(map_pending, prev, &keys[i]))
++			break;
++		prev = &keys[i];
++	}
++
++	return i;
++}
++
++void bridger_bpf_flush_pending(struct device *dev, const struct fdb_key *fkey)
++{
++	unsigned int ifindex = device_ifindex(dev);
++	struct bridger_flow_key keys[BRIDGER_PENDING_FLOWS];
++	unsigned int i, n;
++
++	n = bridger_bpf_pending_keys(keys, ARRAY_SIZE(keys));
++
++	for (i = 0; i < n; i++) {
++		const struct bridger_flow_key *key = &keys[i];
++
++		if (key->ifindex != ifindex ||
++		    device_vlan_get_input(dev, key->vlan) != fkey->vlan)
++			continue;
++		if (memcmp(key->src, fkey->addr, ETH_ALEN))
++			continue;
++
++		bpf_map_delete_elem(map_pending, key);
++	}
++}
++
+ void bridger_bpf_dev_policy_set(struct device *dev)
+ {
+ 	struct bridger_policy_flow val = {};
+@@ -90,15 +134,18 @@ void bridger_bpf_dev_policy_set(struct device *dev)
+ 
+ static void bridger_bpf_poll_pending(struct uloop_timeout *timeout)
+ {
+-	struct bridger_flow_key key = {};
++	struct bridger_flow_key keys[BRIDGER_PENDING_FLOWS];
+ 	struct bridger_pending_flow val;
++	unsigned int i, n;
++
++	n = bridger_bpf_pending_keys(keys, ARRAY_SIZE(keys));
+ 
+-	while (bpf_map_get_next_key(map_pending, &key, &key) == 0) {
+-		if (bpf_map_lookup_elem(map_pending, &key, &val))
++	for (i = 0; i < n; i++) {
++		if (bpf_map_lookup_elem(map_pending, &keys[i], &val))
+ 			continue;
+ 
+-		bpf_map_delete_elem(map_pending, &key);
+-		bridger_check_pending_flow(&key, &val);
++		bpf_map_delete_elem(map_pending, &keys[i]);
++		bridger_check_pending_flow(&keys[i], &val);
+ 	}
+ 
+ 	uloop_timeout_set(timeout, 1000);
+diff --git a/bpf.h b/bpf.h
+index 7dae77e..29dbd07 100644
+--- a/bpf.h
++++ b/bpf.h
+@@ -10,8 +10,9 @@ extern int bridger_bpf_tx_prog_fd;
+ 
+ int bridger_bpf_init(void);
+ void bridger_bpf_dev_policy_set(struct device *dev);
+-void bridger_bpf_flow_upload(struct bridger_flow *flow);
++int bridger_bpf_flow_upload(struct bridger_flow *flow);
+ void bridger_bpf_flow_update(struct bridger_flow *flow);
+ void bridger_bpf_flow_delete(struct bridger_flow *flow);
++void bridger_bpf_flush_pending(struct device *dev, const struct fdb_key *fkey);
+ 
+ #endif
+diff --git a/bridger-bpf.c b/bridger-bpf.c
+index 74a324f..46d2bf5 100644
+--- a/bridger-bpf.c
++++ b/bridger-bpf.c
+@@ -71,7 +71,7 @@ skb_ptr(struct __sk_buff *skb, int offset, int len)
+ 	void *ptr = __skb_data(skb) + offset;
+ 	void *end = (void *)(long)(skb->data_end);
+ 
+-	if (ptr + len >= end)
++	if (ptr + len > end)
+ 		return NULL;
+ 
+ 	return ptr;
+@@ -92,9 +92,19 @@ bridger_offload(struct __sk_buff *skb, struct bridger_offload_flow *offload,
+ 
+ 	diff = key->vlan ^ offload->vlan;
+ 	if (diff & (BRIDGER_VLAN_FLAGS | BRIDGER_VLAN_ID)) {
+-		if ((key->vlan & BRIDGER_VLAN_PRESENT) &&
+-			 bpf_skb_vlan_pop(skb))
++		u16 tci = 0;
++
++		if (key->vlan & BRIDGER_VLAN_PRESENT) {
++			if (skb->vlan_present) {
++				tci = skb->vlan_tci;
++			} else {
++				vlan = data + sizeof(eth);
++				tci = bpf_ntohs(vlan->tci);
++			}
++
++			if (bpf_skb_vlan_pop(skb))
+ 				return -1;
++		}
+ 
+ 		if (offload->vlan & BRIDGER_VLAN_PRESENT) {
+ 			__be16 proto;
+@@ -104,7 +114,9 @@ bridger_offload(struct __sk_buff *skb, struct bridger_offload_flow *offload,
+ 			else
+ 				proto = bpf_htons(ETH_P_8021Q);
+ 
+-			if (bpf_skb_vlan_push(skb, proto, offload->vlan & BRIDGER_VLAN_ID))
++			tci &= ~BRIDGER_VLAN_ID;
++			tci |= offload->vlan & BRIDGER_VLAN_ID;
++			if (bpf_skb_vlan_push(skb, proto, tci))
+ 				return -1;
+ 		}
+ 	}
+@@ -218,8 +230,10 @@ int bridger_input(struct __sk_buff *skb)
+ 
+ 	offload = bpf_map_lookup_elem(&offload_flows, &key);
+ 	if (offload) {
+-		if (!offload->target_port)
++		if (!offload->target_port) {
++			offload->packets++;
+ 			return TC_ACT_UNSPEC;
++		}
+ 
+ 		ret = bridger_offload(skb, offload, &key, &flags);
+ 		goto out;
+diff --git a/device.c b/device.c
+index 8364754..fd63137 100644
+--- a/device.c
++++ b/device.c
+@@ -134,11 +134,15 @@ int device_vlan_get_output(struct device *dev, int vid)
+ 
+ bool device_vlan_state_forwarding(struct device *dev, int vid)
+ {
++	struct bridge *br = device_get_br(dev);
+ 	int i;
+ 
+ 	if (!dev->vlan)
+ 		return true;
+ 
++	if (br && !br->vlan_enabled)
++		return true;
++
+ 	for (i = 0; i < dev->n_vlans; i++) {
+ 		if (vid != dev->vlan[i].id)
+ 			continue;
+@@ -215,6 +219,7 @@ struct device *device_create(int ifindex, enum device_type type, const char *nam
+ 	D("Create %s device %s, ifindex=%d\n", device_types[type], name, ifindex);
+ 	dev = calloc(1, sizeof(*dev));
+ 	dev->type = type;
++	dev->port_forwarding = true;
+ 	dev->node.key = (void *)(uintptr_t)ifindex;
+ 	avl_insert(&devices, &dev->node);
+ 	INIT_LIST_HEAD(&dev->fdb_entries);
+@@ -244,15 +249,85 @@ void device_clear_flows(struct device *dev)
+ 		fdb_clear_flows(f);
+ }
+ 
++void device_clear_vlan_flows(struct device *dev, int vid)
++{
++	struct bridger_flow *flow, *tmp;
++	struct fdb_entry *f;
++
++	list_for_each_entry(f, &dev->fdb_entries, dev_list) {
++		if (f->key.vlan == vid) {
++			fdb_clear_flows(f);
++			continue;
++		}
++
++		if (f->key.vlan)
++			continue;
++
++		list_for_each_entry_safe(flow, tmp, &f->flows_out, fdb_out_list)
++			if (flow->fdb_in->key.vlan == vid)
++				bridger_flow_delete(flow);
++	}
++}
++
++void device_clear_fdb_entries(struct device *dev, struct bridge *br)
++{
++	struct fdb_entry *f, *tmp;
++
++	if (!br)
++		return;
++
++	list_for_each_entry_safe(f, tmp, &dev->fdb_entries, dev_list)
++		fdb_delete(br, f);
++}
++
+ void device_free(struct device *dev)
+ {
++	struct bridge *br = device_get_br(dev);
++	struct device *cur;
++
+ 	D("Free device %s\n", dev->ifname);
+ 
+ 	avl_delete(&devices, &dev->node);
+-	device_clear_flows(dev);
++
++	if (!br && dev->master_ifindex) {
++		struct device *mdev = device_get(dev->master_ifindex);
++		if (mdev)
++			br = mdev->br;
++	}
++
++	if (!br && !list_empty(&dev->fdb_entries))
++		D("WARN freeing device %s with orphaned fdb entries\n", dev->ifname);
++
++	device_clear_fdb_entries(dev, br);
++	device_set_tx_attached(dev, false);
+ 	device_set_attached(dev, false);
++	dev->redirect_dev = 0;
++	bridger_bpf_dev_policy_set(dev);
+ 	if (dev->master)
+ 		list_del(&dev->member_list);
++
++	avl_for_each_element(&devices, cur, node)
++		if (cur->offload_dev == dev)
++			cur->offload_dev = NULL;
++
++	if (dev->br) {
++		struct device *member, *mtmp;
++		struct fdb_entry *f, *ftmp;
++
++		list_for_each_entry_safe(member, mtmp, &dev->br->members, member_list) {
++			device_clear_fdb_entries(member, dev->br);
++			member->master = NULL;
++			member->master_ifindex = 0;
++			list_del_init(&member->member_list);
++			device_update(member);
++		}
++
++		avl_for_each_element_safe(&dev->br->fdb, f, node, ftmp)
++			fdb_delete(dev->br, f);
++
++		free(dev->br);
++	}
++
+ 	free(dev->vlan);
+ 	free(dev);
+ }
+@@ -297,6 +372,7 @@ void device_update(struct device *dev)
+ static void __device_update(struct device *dev)
+ {
+ 	struct device *master, *odev;
++	struct bridge *old_br;
+ 	bool attach;
+ 
+ 	if (!dev->update)
+@@ -304,17 +380,21 @@ static void __device_update(struct device *dev)
+ 
+ 	dev->update = false;
+ 	device_clear_flows(dev);
++	old_br = device_get_br(dev);
+ 	master = device_get(dev->master_ifindex);
+ 	if (dev->master != master) {
+ 		if (!list_empty(&dev->member_list))
+ 			list_del_init(&dev->member_list);
++		device_clear_fdb_entries(dev, old_br);
+ 	}
+ 
+ 	if (master) {
+-		if (master->br)
+-			list_add_tail(&dev->member_list, &master->br->members);
+-		else
++		if (master->br) {
++			if (list_empty(&dev->member_list))
++				list_add_tail(&dev->member_list, &master->br->members);
++		} else {
+ 			master = NULL;
++		}
+ 	}
+ 
+ 	if (dev->master != master)
+diff --git a/device.h b/device.h
+index fb80aad..b6b31e7 100644
+--- a/device.h
++++ b/device.h
+@@ -30,6 +30,7 @@ struct device {
+ 	bool isolated;
+ 	bool offload_update;
+ 	bool port_forwarding;
++	bool resync_seen;
+ 
+ 	struct device *master;
+ 	struct device *offload_dev;
+@@ -89,6 +90,25 @@ static inline struct bridge *device_get_br(struct device *dev)
+ 	return dev->br;
+ }
+ 
++static inline unsigned int device_offload_chain_len(struct device *dev)
++{
++	unsigned int len = 0;
++
++	for (; dev; dev = dev->offload_dev)
++		len++;
++
++	return len;
++}
++
++static inline struct device *
++device_offload_chain_get(struct device *dev, unsigned int idx)
++{
++	for (; idx > 0; idx--)
++		dev = dev->offload_dev;
++
++	return dev;
++}
++
+ static inline bool
+ device_match_phys_switch(struct device *dev1, struct device *dev2)
+ {
+@@ -114,6 +134,8 @@ bool device_vlan_has_tunnel(struct device *dev, int vid);
+ void device_update(struct device *dev);
+ void device_reset_offload_update(void);
+ void device_clear_flows(struct device *dev);
++void device_clear_vlan_flows(struct device *dev, int vid);
++void device_clear_fdb_entries(struct device *dev, struct bridge *br);
+ void device_free(struct device *dev);
+ 
+ #endif
+diff --git a/fdb.c b/fdb.c
+index 346f341..281d168 100644
+--- a/fdb.c
++++ b/fdb.c
+@@ -6,11 +6,20 @@
+ #include <stdlib.h>
+ #include "bridger.h"
+ 
++#define FDB_DELETE_GRACE_MS	2000
++
+ static int fdb_key_cmp(const void *k1, const void *k2, void *ptr)
+ {
+ 	return memcmp(k1, k2, sizeof(struct fdb_key));
+ }
+ 
++static void fdb_delete_timer_cb(struct uloop_timeout *t)
++{
++	struct fdb_entry *f = container_of(t, struct fdb_entry, delete_timer);
++
++	fdb_delete(f->br, f);
++}
++
+ void fdb_init(struct bridge *br)
+ {
+ 	avl_init(&br->fdb, fdb_key_cmp, false, NULL);
+@@ -37,6 +46,8 @@ struct fdb_entry *fdb_create(struct bridge *br, const struct fdb_key *key, struc
+ 	  key->vlan, format_macaddr(key->addr), dev ? dev->ifname : "(none)");
+ 
+ 	f = calloc(1, sizeof(*f));
++	f->delete_timer.cb = fdb_delete_timer_cb;
++	f->br = br;
+ 	memcpy(&f->key, key, sizeof(*key));
+ 	f->node.key = &f->key;
+ 	INIT_LIST_HEAD(&f->dev_list);
+@@ -50,17 +61,45 @@ struct fdb_entry *fdb_create(struct bridge *br, const struct fdb_key *key, struc
+ 
+ void fdb_delete(struct bridge *br, struct fdb_entry *f)
+ {
++	uloop_timeout_cancel(&f->delete_timer);
+ 	D("Delete fdb vlan %d entry %s\n", f->key.vlan, format_macaddr(f->key.addr));
+ 	fdb_set_device(f, NULL);
+ 	avl_delete(&br->fdb, &f->node);
+ 	free(f);
+ }
+ 
++void fdb_schedule_delete(struct fdb_entry *f)
++{
++	/* Keep only the metadata during the grace period, never live flows. */
++	fdb_invalidate(f);
++	uloop_timeout_set(&f->delete_timer, FDB_DELETE_GRACE_MS);
++}
++
++void fdb_invalidate(struct fdb_entry *f)
++{
++	if (f->invalidated)
++		return;
++
++	f->invalidated = true;
++	fdb_clear_flows(f);
++	if (f->dev && !f->dev->br)
++		bridger_bpf_flush_pending(f->dev, &f->key);
++}
++
+ void fdb_set_device(struct fdb_entry *f, struct device *dev)
+ {
++	struct device *old_dev;
++
++	/* Only a confirmed FDB update may make an invalidated entry usable. */
++	uloop_timeout_cancel(&f->delete_timer);
++	f->invalidated = false;
++	f->updated = false;
++
+ 	if (f->dev == dev)
+ 		return;
+ 
++	old_dev = f->dev;
++
+ 	if (f->dev)
+ 		D("Set fdb vlan %d entry %s device to %s\n",
+ 		  f->key.vlan, format_macaddr(f->key.addr), dev ? dev->ifname : "(none)");
+@@ -71,6 +110,9 @@ void fdb_set_device(struct fdb_entry *f, struct device *dev)
+ 	f->dev = dev;
+ 	if (dev)
+ 		list_add(&f->dev_list, &dev->fdb_entries);
++
++	if (old_dev && !old_dev->br)
++		bridger_bpf_flush_pending(old_dev, &f->key);
+ }
+ 
+ void fdb_clear_flows(struct fdb_entry *f)
+diff --git a/fdb.h b/fdb.h
+index 616c7ad..c94aefa 100644
+--- a/fdb.h
++++ b/fdb.h
+@@ -12,12 +12,17 @@ struct fdb_key {
+ 
+ struct fdb_entry {
+ 	struct avl_node node;
++	struct uloop_timeout delete_timer;
+ 
+ 	struct fdb_key key;
+ 	uint16_t ndm_state;
+ 	bool updated;
+ 	bool is_local;
++	bool resync_seen;
++	bool invalidated;
++	bool kernel_seen;
+ 
++	struct bridge *br;
+ 	struct device *dev;
+ 	struct list_head dev_list;
+ 
+@@ -29,6 +34,8 @@ void fdb_init(struct bridge *br);
+ struct fdb_entry *fdb_get(struct bridge *br, const struct fdb_key *key);
+ struct fdb_entry *fdb_create(struct bridge *br, const struct fdb_key *key, struct device *dev);
+ void fdb_delete(struct bridge *br, struct fdb_entry *f);
++void fdb_schedule_delete(struct fdb_entry *f);
++void fdb_invalidate(struct fdb_entry *f);
+ void fdb_set_device(struct fdb_entry *f, struct device *dev);
+ void fdb_clear_flows(struct fdb_entry *f);
+ 
+diff --git a/flow.c b/flow.c
+index a71d136..8633f4c 100644
+--- a/flow.c
++++ b/flow.c
+@@ -2,8 +2,10 @@
+ /*
+  * Copyright (C) 2022 Felix Fietkau <nbd@nbd.name>
+  */
++#include <errno.h>
+ #include <inttypes.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <linux/neighbour.h>
+ #include "bridger.h"
+ 
+@@ -16,7 +18,12 @@ static int flow_key_cmp(const void *k1, const void *k2, void *ptr)
+ 
+ static int flow_sort_key_cmp(const void *k1, const void *k2, void *ptr)
+ {
+-	return memcmp(k1, k2, sizeof(uint64_t));
++	const uint64_t *v1 = k1, *v2 = k2;
++
++	if (*v1 != *v2)
++		return *v1 < *v2 ? -1 : 1;
++
++	return 0;
+ }
+ 
+ static AVL_TREE(flows, flow_key_cmp, false, NULL);
+@@ -52,6 +59,7 @@ void bridger_flow_delete(struct bridger_flow *flow)
+ 	avl_delete(&flows, &flow->node);
+ 	bridger_bpf_flow_delete(flow);
+ 	bridger_nl_flow_offload_del(flow);
++	free(flow);
+ }
+ 
+ void bridger_check_pending_flow(struct bridger_flow_key *key,
+@@ -63,13 +71,16 @@ void bridger_check_pending_flow(struct bridger_flow_key *key,
+ 	char src[20], dest[20];
+ 	struct device *dev;
+ 	struct fdb_key fkey = {};
++	uint16_t redirect_flags;
++	uint32_t target_port;
+ 	int out_vlan;
++	int ret;
+ 
+ 	if (!memcmp(key->src, key->dest, ETH_ALEN))
+ 		return;
+ 
+ 	dev = device_get(key->ifindex);
+-	if (!dev)
++	if (!dev || !dev->attached)
+ 		return;
+ 
+ 	br = device_get_br(dev);
+@@ -84,11 +95,34 @@ void bridger_check_pending_flow(struct bridger_flow_key *key,
+ 	fdb_in = fdb_get(br, &fkey);
+ 
+ 	if (fdb_in && fdb_in->dev != dev) {
+-		D("Skip pending flow: received on %s, but fdb entry is on %s\n",
+-		  dev->ifname, fdb_in->dev->ifname);
++		D("Pending flow disagrees with FDB: %s on %s, packet on %s\n",
++		  format_macaddr(fkey.addr), fdb_in->dev->ifname, dev->ifname);
++		/*
++		 * The kernel reports every port change, so for an entry it
++		 * reported, the record is stale or an update is still queued.
++		 * Only an entry made from a pending record needs a resync.
++		 */
++		if (fdb_in->invalidated || fdb_in->kernel_seen)
++			return;
++
++		fdb_invalidate(fdb_in);
++		bridger_nl_request_resync();
+ 		return;
+ 	}
+ 
++	if (fdb_in && fdb_in->invalidated) {
++		/*
++		 * Behind a redirect, the kernel learns only from ARP, ND and
++		 * broadcast frames. Invalidation flushed older records (best
++		 * effort), so this record confirms the entry.
++		 */
++		if (!dev->redirect_dev || !fdb_in->kernel_seen)
++			return;
++
++		fdb_in->kernel_seen = false;
++		fdb_set_device(fdb_in, dev);
++	}
++
+ 	if (dev->redirect_dev) {
+ 		if (!fdb_in) {
+ 			fdb_in = fdb_create(br, &fkey, dev);
+@@ -119,7 +153,7 @@ void bridger_check_pending_flow(struct bridger_flow_key *key,
+ 	  key->vlan & BRIDGER_VLAN_ID, val->packets,
+ 	  fdb_out ? fdb_out->dev->ifname : "(unknown)");
+ 
+-	if (!fdb_in || !fdb_out)
++	if (!fdb_in || !fdb_out || fdb_out->invalidated)
+ 		return;
+ 
+ 	if (device_match_phys_switch(fdb_in->dev, fdb_out->dev))
+@@ -136,6 +170,9 @@ void bridger_check_pending_flow(struct bridger_flow_key *key,
+ 	if (fdb_in->dev->isolated && fdb_out->dev->isolated)
+ 		return;
+ 
++	if (bridger_ubus_dev_name_blacklisted(fdb_out->dev))
++		return;
++
+ 	if (!device_vlan_state_forwarding(fdb_in->dev, fkey.vlan))
+ 		return;
+ 
+@@ -155,15 +192,28 @@ void bridger_check_pending_flow(struct bridger_flow_key *key,
+ 	if (out_vlan < 0)
+ 		return;
+ 
++	target_port = device_ifindex(fdb_out->dev);
++	redirect_flags = fdb_out->dev->br ? BPF_F_INGRESS : 0;
++	if (!bridge_local_rx && fdb_out->dev->br)
++		target_port = 0;
++
+ 	flow = avl_find_element(&flows, key, flow, node);
+-	if (!flow) {
++	if (flow) {
++		flow->cur_packets += val->packets;
++		if (flow->fdb_in == fdb_in && flow->fdb_out == fdb_out &&
++		    flow->offload.target_port == target_port &&
++		    flow->offload.vlan == out_vlan &&
++		    flow->offload.redirect_flags == redirect_flags)
++			return;
++
++		__bridger_flow_delete(flow);
++	} else {
+ 		flow = calloc(1, sizeof(*flow));
+ 		flow->node.key = &flow->key;
+ 		flow->sort_node.key = &flow->avg_packets;
+ 		memcpy(&flow->key, key, sizeof(flow->key));
++		bridger_ewma(&flow->avg_packets, val->packets);
+ 		avl_insert(&flows, &flow->node);
+-	} else {
+-		__bridger_flow_delete(flow);
+ 	}
+ 
+ 	flow->fdb_in = fdb_in;
+@@ -172,43 +222,70 @@ void bridger_check_pending_flow(struct bridger_flow_key *key,
+ 	flow->fdb_out = fdb_out;
+ 	list_add(&flow->fdb_out_list, &fdb_out->flows_out);
+ 
+-	flow->offload.target_port = device_ifindex(fdb_out->dev);
++	flow->offload.target_port = target_port;
+ 	flow->offload.vlan = out_vlan;
+-	flow->offload.redirect_flags = fdb_out->dev->br ? BPF_F_INGRESS : 0;
+-	if (!bridge_local_rx && fdb_out->dev->br)
+-		flow->offload.target_port = 0;
++	flow->offload.redirect_flags = redirect_flags;
++
++	avl_insert(&sorted_flows, &flow->sort_node);
++
++	while ((ret = bridger_bpf_flow_upload(flow)) != 0) {
++		struct bridger_flow *victim;
++
++		if (ret != -E2BIG) {
++			D("Failed to upload flow: %s\n", strerror(-ret));
++			bridger_flow_delete(flow);
++			return;
++		}
++
++		victim = avl_first_element(&sorted_flows, victim, sort_node);
++		if (victim == flow || victim->avg_packets >= flow->avg_packets) {
++			bridger_flow_delete(flow);
++			return;
++		}
++
++		bridger_flow_delete(victim);
++	}
+ 
+-	bridger_bpf_flow_upload(flow);
+ 	if (!fdb_in->dev->br && !fdb_out->dev->br)
+ 		bridger_nl_flow_offload_add(flow);
+-
+-	avl_insert(&sorted_flows, &flow->sort_node);
++	else
++		bridger_nl_flow_offload_del(flow);
+ }
+ 
+ static void
+ bridger_flow_update_cb(struct uloop_timeout *timeout)
+ {
+ 	struct bridger_flow *flow, *tmp;
++	struct fdb_entry *f;
++	struct device *dev;
+ 
+ 	device_reset_offload_update();
+ 
+-	avl_for_each_element(&flows, flow, node) {
+-		flow->fdb_in->updated = false;
+-		flow->fdb_out->updated = false;
++	avl_for_each_element(&devices, dev, node) {
++		if (!dev->br)
++			continue;
++
++		avl_for_each_element(&dev->br->fdb, f, node)
++			f->updated = false;
+ 	}
+ 
+ 	avl_for_each_element_safe(&flows, flow, node, tmp) {
+ 		avl_delete(&sorted_flows, &flow->sort_node);
+ 		bridger_bpf_flow_update(flow);
+ 		bridger_nl_flow_offload_update(flow);
++		bridger_ewma(&flow->avg_packets, flow->cur_packets);
+ 		avl_insert(&sorted_flows, &flow->sort_node);
+ 
+ 		flow_debug_msg(flow, "Update");
+ 
+ 		if (flow->cur_packets)
+ 			flow->idle = 0;
+-		else if (++flow->idle >= 30)
++		else if (++flow->idle >= 30) {
+ 			bridger_flow_delete(flow);
++			continue;
++		}
++
++		flow->cur_packets = 0;
+ 
+ 		if (flow->idle)
+ 			continue;
+diff --git a/flow.h b/flow.h
+index 4b8cbdd..8ad0c6e 100644
+--- a/flow.h
++++ b/flow.h
+@@ -17,8 +17,7 @@ struct bridger_flow {
+ 	uint64_t offload_packets;
+ 	int idle;
+ 
+-	uint16_t offload_ifindex;
+-	uint16_t offload_id;
++	int offload_ifindex;
+ 
+ 	struct fdb_entry *fdb_in, *fdb_out;
+ 	struct list_head fdb_in_list, fdb_out_list;
+diff --git a/main.c b/main.c
+index 3c0f765..3e5d251 100644
+--- a/main.c
++++ b/main.c
+@@ -7,6 +7,7 @@
+ #include "bridger.h"
+ 
+ static int debug_level = 0;
++bool bridge_local_rx;
+ 
+ #ifdef UBUS_SUPPORT
+ static struct udebug ud;
+diff --git a/nl.c b/nl.c
+index 906bb04..fb44edc 100644
+--- a/nl.c
++++ b/nl.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2022 Felix Fietkau <nbd@nbd.name>
+  */
+ #define _GNU_SOURCE
++#include <poll.h>
+ #include <sys/socket.h>
+ #include <sys/utsname.h>
+ #include <netinet/if_ether.h>
+@@ -65,12 +66,14 @@ handle_newlink_brvlan(struct device *dev, struct nlattr *info)
+ {
+ 	struct nlattr *tb[__IFLA_BRIDGE_VLAN_TUNNEL_MAX];
+ 	const struct bridge_vlan_info *vinfo;
++	struct vlan *old_vlan = dev->vlan;
++	int old_n_vlans = dev->n_vlans;
+ 	struct nlattr *cur;
+ 	uint16_t vid_start = 0;
+ 	int start = 0, end = 0;
+ 	int n_vlan = 0;
+ 	int rem;
+-	int i;
++	int i, j;
+ 
+ 	D("Update vlans on device %s\n", dev->ifname);
+ 
+@@ -150,6 +153,17 @@ handle_newlink_brvlan(struct device *dev, struct nlattr *info)
+ 			    dev->vlan[i].id <= end)
+ 				dev->vlan[i].tunnel = 1;
+ 	}
++
++	for (i = 0; i < dev->n_vlans; i++)
++		for (j = 0; j < old_n_vlans; j++) {
++			if (dev->vlan[i].id != old_vlan[j].id)
++				continue;
++
++			dev->vlan[i].forwarding = old_vlan[j].forwarding;
++			break;
++		}
++
++	free(old_vlan);
+ }
+ 
+ static void
+@@ -189,6 +203,8 @@ handle_newlink(struct nlmsghdr *nh)
+ 			return;
+ 	}
+ 
++	dev->resync_seen = true;
++
+ 	if ((cur = tb[IFLA_ADDRESS]) != NULL &&
+ 	    nla_len(cur) == ETH_ALEN)
+ 		memcpy(dev->addr, nla_data(cur), ETH_ALEN);
+@@ -235,8 +251,6 @@ handle_newlink(struct nlmsghdr *nh)
+ 	if (tbp[IFLA_BRPORT_STATE]) {
+ 		uint8_t state = nla_get_u8(tbp[IFLA_BRPORT_STATE]);
+ 		dev->port_forwarding = (state == BR_STATE_FORWARDING);
+-	} else {
+-		dev->port_forwarding = true;
+ 	}
+ 
+ 	device_update(dev);
+@@ -257,52 +271,71 @@ handle_dellink(struct nlmsghdr *nh)
+ 		device_free(dev);
+ 		break;
+ 	case PF_BRIDGE:
+-		dev->master_ifindex = 0;
+-		device_update(dev);
++		handle_newlink(nh);
+ 		break;
+ 	}
+ }
+ 
+ static void
+-handle_vlan(struct nlmsghdr *nh)
++handle_vlan_entry(struct device *dev, struct nlattr *attr)
+ {
+-	struct br_vlan_msg *bvm = NLMSG_DATA(nh);
+-	struct nlattr *tb[BRIDGE_VLANDB_MAX + 1];
+-	struct nlattr *tb_entry[BRIDGE_VLANDB_ENTRY_MAX + 1];
+-	struct device *dev;
+-	uint16_t vid;
++	struct nlattr *tb[BRIDGE_VLANDB_ENTRY_MAX + 1];
++	const struct bridge_vlan_info *vinfo;
++	uint16_t vid, vid_end;
+ 	uint8_t state;
+ 	bool forwarding;
+ 	int i;
+ 
+-	nlmsg_parse(nh, sizeof(struct br_vlan_msg), tb, BRIDGE_VLANDB_MAX, NULL);
+-	if (!tb[BRIDGE_VLANDB_ENTRY])
++	nla_parse_nested(tb, BRIDGE_VLANDB_ENTRY_MAX, attr, NULL);
++	if (!tb[BRIDGE_VLANDB_ENTRY_INFO])
+ 		return;
+ 
+-	dev = device_get(bvm->ifindex);
+-	if (!dev || !dev->vlan)
+-		return;
+-
+-	nla_parse_nested(tb_entry, BRIDGE_VLANDB_ENTRY_MAX, tb[BRIDGE_VLANDB_ENTRY], NULL);
+-	if (!tb_entry[BRIDGE_VLANDB_ENTRY_INFO])
+-		return;
+-
+-	vid = nla_get_u16(tb_entry[BRIDGE_VLANDB_ENTRY_INFO]);
++	vinfo = nla_data(tb[BRIDGE_VLANDB_ENTRY_INFO]);
++	vid = vid_end = vinfo->vid;
++	if (tb[BRIDGE_VLANDB_ENTRY_RANGE])
++		vid_end = nla_get_u16(tb[BRIDGE_VLANDB_ENTRY_RANGE]);
+ 
+-	if (tb_entry[BRIDGE_VLANDB_ENTRY_STATE])
+-		state = nla_get_u8(tb_entry[BRIDGE_VLANDB_ENTRY_STATE]);
++	if (tb[BRIDGE_VLANDB_ENTRY_STATE])
++		state = nla_get_u8(tb[BRIDGE_VLANDB_ENTRY_STATE]);
+ 	else
+ 		state = BR_STATE_FORWARDING;
+ 
+ 	forwarding = (state == BR_STATE_FORWARDING);
+ 
+ 	for (i = 0; i < dev->n_vlans; i++) {
+-		if (dev->vlan[i].id == vid) {
+-			dev->vlan[i].forwarding = forwarding;
+-			D("Update vlan %d state=%d on device %s\n",
+-			  vid, state, dev->ifname);
+-			break;
+-		}
++		if (dev->vlan[i].id < vid || dev->vlan[i].id > vid_end)
++			continue;
++
++		if (dev->vlan[i].forwarding == forwarding)
++			continue;
++
++		dev->vlan[i].forwarding = forwarding;
++		D("Update vlan %d state=%d on device %s\n",
++		  dev->vlan[i].id, state, dev->ifname);
++
++		if (!forwarding)
++			device_clear_vlan_flows(dev, dev->vlan[i].id);
++	}
++}
++
++static void
++handle_vlan(struct nlmsghdr *nh)
++{
++	struct br_vlan_msg *bvm = NLMSG_DATA(nh);
++	struct nlattr *cur;
++	struct device *dev;
++	int rem;
++
++	dev = device_get(bvm->ifindex);
++	if (!dev || !dev->vlan)
++		return;
++
++	nla_for_each_attr(cur, nlmsg_attrdata(nh, sizeof(struct br_vlan_msg)),
++			  nlmsg_attrlen(nh, sizeof(struct br_vlan_msg)), rem) {
++		if (nla_type(cur) != BRIDGE_VLANDB_ENTRY)
++			continue;
++
++		handle_vlan_entry(dev, cur);
+ 	}
+ }
+ 
+@@ -317,8 +350,10 @@ handle_neigh(struct nlmsghdr *nh, bool add)
+ 	struct bridge *br;
+ 	const uint8_t *addr;
+ 
+-	if (r->ndm_family != AF_BRIDGE ||
+-	    r->ndm_state == NUD_STALE)
++	if (r->ndm_family != AF_BRIDGE)
++		return;
++
++	if (add && r->ndm_state == NUD_STALE)
+ 		return;
+ 
+ 	nlmsg_parse(nh, sizeof(struct ndmsg), tb, NDA_MAX, NULL);
+@@ -351,8 +386,8 @@ handle_neigh(struct nlmsghdr *nh, bool add)
+ 
+ 	if (!add) {
+ 		f = fdb_get(br, &key);
+-		if (f)
+-			fdb_delete(br, f);
++		if (f && f->dev == dev)
++			fdb_schedule_delete(f);
+ 		return;
+ 	}
+ 
+@@ -362,6 +397,8 @@ handle_neigh(struct nlmsghdr *nh, bool add)
+ 	f = fdb_create(br, &key, dev);
+ 	f->ndm_state = r->ndm_state;
+ 	f->is_local = (r->ndm_state == NUD_PERMANENT);
++	f->resync_seen = true;
++	f->kernel_seen = true;
+ }
+ 
+ static void
+@@ -467,6 +504,7 @@ bridger_nl_event_cb(struct nl_msg *msg, void *arg)
+ 	recv_idle = false;
+ 	switch (nh->nlmsg_type) {
+ 	case RTM_NEWLINK:
++	case RTM_SETLINK:
+ 		handle_newlink(nh);
+ 		break;
+ 	case RTM_DELLINK:
+@@ -488,6 +526,12 @@ bridger_nl_event_cb(struct nl_msg *msg, void *arg)
+ 	return NL_SKIP;
+ }
+ 
++void bridger_nl_request_resync(void)
++{
++	if (!resync_timer.pending)
++		uloop_timeout_set(&resync_timer, 1);
++}
++
+ static void
+ bridger_nl_sock_cb(struct uloop_fd *fd, unsigned int events)
+ {
+@@ -497,11 +541,97 @@ bridger_nl_sock_cb(struct uloop_fd *fd, unsigned int events)
+ 		recv_idle = true;
+ 		ret = nl_recvmsgs_default(event_sock);
+ 		if (ret == -NLE_NOMEM)
+-			uloop_timeout_set(&resync_timer, 1);
++			bridger_nl_request_resync();
+ 	} while (!recv_idle);
+ }
+ 
+-static void bridger_refresh_linkinfo(void)
++static bool resync_done;
++static bool resync_error;
++static uint32_t resync_seq;
++
++static int
++bridger_nl_resync_finish_cb(struct nl_msg *msg, void *arg)
++{
++	struct nlmsghdr *nh = nlmsg_hdr(msg);
++
++	if (nh->nlmsg_seq != resync_seq)
++		return NL_SKIP;
++
++	if (nh->nlmsg_flags & NLM_F_DUMP_INTR)
++		resync_error = true;
++
++	resync_done = true;
++	return NL_STOP;
++}
++
++static int
++bridger_nl_resync_error_cb(struct sockaddr_nl *nla, struct nlmsgerr *err,
++			   void *arg)
++{
++	struct nlmsghdr *nlh = (struct nlmsghdr *)err - 1;
++
++	if (nlh->nlmsg_seq != resync_seq)
++		return NL_SKIP;
++
++	resync_error = true;
++	resync_done = true;
++	return NL_STOP;
++}
++
++static int
++bridger_nl_resync_wait(void)
++{
++	struct pollfd pfd = {
++		.fd = nl_socket_get_fd(event_sock),
++		.events = POLLIN,
++	};
++	struct nl_cb *cb;
++	int ret = 0;
++
++	cb = nl_cb_clone(nl_socket_get_cb(event_sock));
++	if (!cb)
++		return -1;
++
++	nl_cb_set(cb, NL_CB_FINISH, NL_CB_CUSTOM, bridger_nl_resync_finish_cb, NULL);
++	nl_cb_err(cb, NL_CB_CUSTOM, bridger_nl_resync_error_cb, NULL);
++
++	resync_done = false;
++	resync_error = false;
++
++	while (!resync_done) {
++		if (poll(&pfd, 1, 1000) <= 0) {
++			ret = -1;
++			break;
++		}
++
++		ret = nl_recvmsgs(event_sock, cb);
++		if (ret < 0)
++			break;
++	}
++
++	nl_cb_put(cb);
++
++	if (ret < 0 || resync_error)
++		return -1;
++
++	return 0;
++}
++
++static int
++bridger_nl_resync_request(struct nl_msg *msg)
++{
++	int ret;
++
++	ret = nl_send_auto_complete(event_sock, msg);
++	resync_seq = nlmsg_hdr(msg)->nlmsg_seq;
++	nlmsg_free(msg);
++	if (ret < 0)
++		return -1;
++
++	return bridger_nl_resync_wait();
++}
++
++static int bridger_refresh_linkinfo(void)
+ {
+ 	static struct ifinfomsg llmsg = { .ifi_family = PF_BRIDGE };
+ 	struct nl_msg *msg;
+@@ -509,8 +639,8 @@ static void bridger_refresh_linkinfo(void)
+ 	msg = nlmsg_alloc_simple(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP);
+ 	nlmsg_append(msg, &llmsg, sizeof(llmsg), 0);
+ 	nla_put_u32(msg, IFLA_EXT_MASK, RTEXT_FILTER_BRVLAN);
+-	nl_send_auto_complete(event_sock, msg);
+-	nl_wait_for_ack(event_sock);
++
++	return bridger_nl_resync_request(msg);
+ }
+ 
+ static int bridger_nl_set_bpf_prog(int ifindex, int fd, bool ingress)
+@@ -754,6 +884,7 @@ __bridger_nl_flow_offload_add(struct bridger_flow *flow, struct device *dev)
+ int bridger_nl_flow_offload_add(struct bridger_flow *flow)
+ {
+ 	struct device *dev;
++	unsigned int i;
+ 	int ifindex;
+ 	int ret = -1;
+ 
+@@ -763,10 +894,18 @@ int bridger_nl_flow_offload_add(struct bridger_flow *flow)
+ 	if (flow->offload_ifindex)
+ 		bridger_nl_flow_offload_del(flow);
+ 
+-	for (dev = flow->fdb_in->dev; dev; dev = dev->offload_dev) {
++	/*
++	 * A DSA user port cannot redirect to a device behind its conduit.
++	 * Flows between two ports of the same switch are skipped earlier, so
++	 * an offloaded flow always leaves the switch through its conduit.
++	 * Start at the lowest device of the chain and fall back upwards.
++	 */
++	for (i = device_offload_chain_len(flow->fdb_in->dev); i > 0; i--) {
++		dev = device_offload_chain_get(flow->fdb_in->dev, i - 1);
+ 		ifindex = device_ifindex(dev);
+ 		ret = __bridger_nl_flow_offload_add(flow, dev);
+-		D("Add flow on %s: %s\n", dev->ifname, ret ? strerror(-ret) : "Success");
++		D("Add flow on %s: %s\n", dev->ifname,
++		  ret ? nl_geterror(ret) : "Success");
+ 		if (!ret)
+ 			break;
+ 	}
+@@ -783,6 +922,11 @@ int bridger_nl_flow_offload_add(struct bridger_flow *flow)
+ 
+ void bridger_nl_flow_offload_update(struct bridger_flow *flow)
+ {
++	struct tcmsg tcmsg = {
++		.tcm_parent = TC_H_MAKE(TC_H_CLSACT, TC_H_MIN_INGRESS),
++		.tcm_family = AF_UNSPEC,
++		.tcm_ifindex = flow->offload_ifindex,
++	};
+ 	struct nl_msg *msg;
+ 	struct device *dev;
+ 
+@@ -800,7 +944,8 @@ void bridger_nl_flow_offload_update(struct bridger_flow *flow)
+ 		return;
+ 
+ 	dev->offload_update = false;
+-	msg = bridger_nl_flow_offload_msg(flow, flow->offload_ifindex, RTM_GETTFILTER);
++	msg = nlmsg_alloc_simple(RTM_GETTFILTER, NLM_F_REQUEST | NLM_F_DUMP);
++	nlmsg_append(msg, &tcmsg, sizeof(tcmsg), NLMSG_ALIGNTO);
+ 	nl_send_auto_complete(cmd_sock, msg);
+ 	nlmsg_free(msg);
+ 	nl_wait_for_ack(cmd_sock);
+@@ -864,7 +1009,8 @@ int bridger_nl_fdb_refresh(struct fdb_entry *f)
+ 	struct nl_msg *msg;
+ 	int ret;
+ 
+-	if (!f->dev || f->updated || (f->ndm_state & NUD_PERMANENT))
++	if (!f->dev || f->invalidated || f->updated ||
++	    (f->ndm_state & NUD_PERMANENT))
+ 		return 0;
+ 
+ 	ndmsg.ndm_ifindex = device_ifindex(f->dev);
+@@ -901,7 +1047,7 @@ bridge_nl_error_cb(struct sockaddr_nl *nla, struct nlmsgerr *err,
+ 		return NL_SKIP;
+ 
+ 	if (!(nlh->nlmsg_flags & NLM_F_ACK_TLVS))
+-		return NL_SKIP;
++		return NL_STOP;
+ 
+ 	if (!(nlh->nlmsg_flags & NLM_F_CAPPED))
+ 		ack_len += err->msg.nlmsg_len - sizeof(*nlh);
+@@ -915,7 +1061,7 @@ bridge_nl_error_cb(struct sockaddr_nl *nla, struct nlmsgerr *err,
+ 
+ 	D("Netlink error(%d): %s\n", err->error, errstr);
+ 
+-	return NL_SKIP;
++	return NL_STOP;
+ }
+ 
+ struct nl_sock *
+@@ -966,34 +1112,71 @@ static bool bridger_has_flow_offload(void)
+ 	return true;
+ }
+ 
++#ifdef NL_UDEBUG
+ static void bridger_nl_udebug_cb(void *priv, struct nl_msg *msg)
+ {
+     struct nlmsghdr *nlh = nlmsg_hdr(msg);
+ 
+     udebug_netlink_msg(priv, nlmsg_get_proto(msg), nlh, nlh->nlmsg_len);
+ }
++#endif
+ 
+ static void bridger_nl_resync(struct uloop_timeout *t)
+ {
+ 	static struct ifinfomsg llmsg = { .ifi_family = AF_UNSPEC };
+ 	static struct ndmsg ndmsg = { .ndm_family = PF_BRIDGE };
+ 	static struct br_vlan_msg bvmsg = { .family = PF_BRIDGE };
++	struct device *dev, *dtmp;
++	struct fdb_entry *f, *ftmp;
+ 	struct nl_msg *msg;
+ 
+-	nl_send_simple(event_sock, RTM_GETLINK, NLM_F_DUMP | NLM_F_REQUEST, &llmsg, sizeof(llmsg));
+-	nl_wait_for_ack(event_sock);
++	avl_for_each_element(&devices, dev, node)
++		dev->resync_seen = false;
++
++	msg = nlmsg_alloc_simple(RTM_GETLINK, NLM_F_REQUEST | NLM_F_DUMP);
++	nlmsg_append(msg, &llmsg, sizeof(llmsg), NLMSG_ALIGNTO);
++	if (bridger_nl_resync_request(msg))
++		goto retry;
++
++	avl_for_each_element_safe(&devices, dev, node, dtmp)
++		if (!dev->resync_seen)
++			device_free(dev);
++
++	if (bridger_refresh_linkinfo())
++		goto retry;
+ 
+ 	msg = nlmsg_alloc_simple(RTM_GETVLAN, NLM_F_REQUEST | NLM_F_DUMP);
+ 	nlmsg_append(msg, &bvmsg, sizeof(bvmsg), NLMSG_ALIGNTO);
+ 	nla_put_u32(msg, BRIDGE_VLANDB_DUMP_FLAGS, 0);
+-	nl_send_auto_complete(event_sock, msg);
+-	nlmsg_free(msg);
+-	nl_wait_for_ack(event_sock);
++	if (bridger_nl_resync_request(msg))
++		goto retry;
++
++	avl_for_each_element(&devices, dev, node) {
++		if (!dev->br)
++			continue;
++
++		avl_for_each_element(&dev->br->fdb, f, node)
++			f->resync_seen = false;
++	}
+ 
+-	bridger_refresh_linkinfo();
++	msg = nlmsg_alloc_simple(RTM_GETNEIGH, NLM_F_REQUEST | NLM_F_DUMP);
++	nlmsg_append(msg, &ndmsg, sizeof(ndmsg), NLMSG_ALIGNTO);
++	if (bridger_nl_resync_request(msg))
++		goto retry;
++
++	avl_for_each_element(&devices, dev, node) {
++		if (!dev->br)
++			continue;
++
++		avl_for_each_element_safe(&dev->br->fdb, f, node, ftmp)
++			if (!f->resync_seen)
++				fdb_delete(dev->br, f);
++	}
++
++	return;
+ 
+-	nl_send_simple(event_sock, RTM_GETNEIGH, NLM_F_DUMP | NLM_F_REQUEST, &ndmsg, sizeof(ndmsg));
+-	nl_wait_for_ack(event_sock);
++retry:
++	uloop_timeout_set(t, 1000);
+ }
+ 
+ int bridger_nl_init(void)
+@@ -1018,6 +1201,7 @@ int bridger_nl_init(void)
+ 		  bridge_nl_error_cb, NULL);
+ 	nl_socket_add_membership(event_sock, RTNLGRP_LINK);
+ 	nl_socket_add_membership(event_sock, RTNLGRP_NEIGH);
++	nl_socket_add_membership(event_sock, RTNLGRP_BRVLAN);
+ 
+ #ifdef NL_UDEBUG
+ 	nl_socket_set_tx_debug_cb(cmd_sock, bridger_nl_udebug_cb, &udb_nl);
+diff --git a/nl.h b/nl.h
+index bd98668..88c8595 100644
+--- a/nl.h
++++ b/nl.h
+@@ -6,6 +6,7 @@
+ #define __BRIDGER_NL_H
+ 
+ int bridger_nl_init(void);
++void bridger_nl_request_resync(void);
+ 
+ int bridger_nl_device_attach(struct device *dev, bool tx);
+ void bridger_nl_device_detach(struct device *dev, bool tx);
+diff --git a/ubus.c b/ubus.c
+index da2efd0..b14aa9d 100644
+--- a/ubus.c
++++ b/ubus.c
+@@ -14,9 +14,8 @@ static struct ubus_auto_conn conn;
+ static KVLIST(blacklist, kvlist_blob_len);
+ static bool bridge_local_tx = true;
+ static struct udebug_ubus udebug;
+-bool bridge_local_rx;
+ 
+-bool bridger_ubus_dev_blacklisted(struct device *dev)
++bool bridger_ubus_dev_name_blacklisted(struct device *dev)
+ {
+ 	struct blob_attr *list, *cur;
+ 	const char *name;
+@@ -29,18 +28,27 @@ bool bridger_ubus_dev_blacklisted(struct device *dev)
+ 			if (dev->master &&
+ 			    !fnmatch(blobmsg_get_string(cur), dev->master->ifname, 0))
+ 				return true;
+-			if (!bridge_local_tx && dev->br)
+-				return true;
+ 		}
+ 
+ 	return false;
+ }
+ 
++bool bridger_ubus_dev_blacklisted(struct device *dev)
++{
++	if (!bridge_local_tx && dev->br)
++		return true;
++
++	return bridger_ubus_dev_name_blacklisted(dev);
++}
++
+ static void bridger_blacklist_update(void)
+ {
+ 	struct device *dev;
+ 
+ 	avl_for_each_element(&devices, dev, node) {
++		if (bridger_ubus_dev_name_blacklisted(dev))
++			device_clear_flows(dev);
++
+ 		if (dev->attached ==
+ 		    ((dev->master || dev->br) && !bridger_ubus_dev_blacklisted(dev)))
+ 			continue;
+diff --git a/ubus.h b/ubus.h
+index 530f2ba..8c28b24 100644
+--- a/ubus.h
++++ b/ubus.h
+@@ -9,6 +9,7 @@
+ int bridger_ubus_init(void);
+ void bridger_ubus_stop(void);
+ bool bridger_ubus_dev_blacklisted(struct device *dev);
++bool bridger_ubus_dev_name_blacklisted(struct device *dev);
+ #else
+ static inline int bridger_ubus_init(void)
+ {
+@@ -21,6 +22,10 @@ static inline bool bridger_ubus_dev_blacklisted(struct device *dev)
+ {
+ 	return false;
+ }
++static inline bool bridger_ubus_dev_name_blacklisted(struct device *dev)
++{
++	return false;
++}
+ #endif
+ 
+ #endif

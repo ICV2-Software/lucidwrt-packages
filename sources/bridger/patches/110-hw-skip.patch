@@ -1,0 +1,153 @@
+Subject: [PATCH] flow: allow keeping selected devices out of hardware offload
+
+On MT7986 a flow that enters from a Wi-Fi client and is bound in the PPE
+delays that client's remaining software-path packets by up to several
+hundred milliseconds. Traffic sent by hardware to a 4-address station peer
+can be lost on the same SoC. Neither needs the BPF redirect to be disabled.
+
+Add the set_config lists hw_skip_rx and hw_skip_tx. They hold device name
+patterns. Flows that enter or leave through a matching device keep the BPF
+redirect and are not offloaded. Behaviour is unchanged without them.
+
+---
+diff --git a/flow.c b/flow.c
+index 8633f4c..a7cea8c 100644
+--- a/flow.c
++++ b/flow.c
+@@ -246,7 +246,9 @@ void bridger_check_pending_flow(struct bridger_flow_key *key,
+ 		bridger_flow_delete(victim);
+ 	}
+ 
+-	if (!fdb_in->dev->br && !fdb_out->dev->br)
++	if (!fdb_in->dev->br && !fdb_out->dev->br &&
++	    !bridger_ubus_dev_hw_skip(fdb_in->dev, true) &&
++	    !bridger_ubus_dev_hw_skip(fdb_out->dev, false))
+ 		bridger_nl_flow_offload_add(flow);
+ 	else
+ 		bridger_nl_flow_offload_del(flow);
+diff --git a/ubus.c b/ubus.c
+index b14aa9d..6d2649c 100644
+--- a/ubus.c
++++ b/ubus.c
+@@ -12,6 +12,7 @@
+ 
+ static struct ubus_auto_conn conn;
+ static KVLIST(blacklist, kvlist_blob_len);
++static KVLIST(hw_skip, kvlist_blob_len);
+ static bool bridge_local_tx = true;
+ static struct udebug_ubus udebug;
+ 
+@@ -33,6 +34,23 @@ bool bridger_ubus_dev_name_blacklisted(struct device *dev)
+ 	return false;
+ }
+ 
++/* Flows of these devices keep the BPF redirect but are not offloaded to hardware */
++bool bridger_ubus_dev_hw_skip(struct device *dev, bool rx)
++{
++	struct blob_attr *list, *cur;
++	int rem;
++
++	list = kvlist_get(&hw_skip, rx ? "rx" : "tx");
++	if (!list)
++		return false;
++
++	blobmsg_for_each_attr(cur, list, rem)
++		if (!fnmatch(blobmsg_get_string(cur), dev->ifname, 0))
++			return true;
++
++	return false;
++}
++
+ bool bridger_ubus_dev_blacklisted(struct device *dev)
+ {
+ 	if (!bridge_local_tx && dev->br)
+@@ -142,6 +160,8 @@ enum {
+ 	BRIDGER_CONFIG_LOCAL_TX,
+ 	BRIDGER_CONFIG_LOCAL_RX,
+ 	BRIDGER_CONFIG_BLACKLIST,
++	BRIDGER_CONFIG_HW_SKIP_RX,
++	BRIDGER_CONFIG_HW_SKIP_TX,
+ 	__BRIDGER_CONFIG_MAX
+ };
+ 
+@@ -149,8 +169,24 @@ static const struct blobmsg_policy config_policy[__BRIDGER_CONFIG_MAX] = {
+ 	[BRIDGER_CONFIG_LOCAL_RX] = { "bridge_local_rx", BLOBMSG_TYPE_BOOL },
+ 	[BRIDGER_CONFIG_LOCAL_TX] = { "bridge_local_tx", BLOBMSG_TYPE_BOOL },
+ 	[BRIDGER_CONFIG_BLACKLIST] = { "blacklist", BLOBMSG_TYPE_ARRAY },
++	[BRIDGER_CONFIG_HW_SKIP_RX] = { "hw_skip_rx", BLOBMSG_TYPE_ARRAY },
++	[BRIDGER_CONFIG_HW_SKIP_TX] = { "hw_skip_tx", BLOBMSG_TYPE_ARRAY },
+ };
+ 
++static bool
++bridger_hw_skip_set(const char *name, struct blob_attr *val)
++{
++	if (blob_attr_equal(kvlist_get(&hw_skip, name), val))
++		return false;
++
++	if (val)
++		kvlist_set(&hw_skip, name, val);
++	else
++		kvlist_delete(&hw_skip, name);
++
++	return true;
++}
++
+ static int
+ bridger_set_config(struct ubus_context *ctx, struct ubus_object *obj,
+ 		   struct ubus_request_data *req, const char *method,
+@@ -160,11 +196,18 @@ bridger_set_config(struct ubus_context *ctx, struct ubus_object *obj,
+ 	struct blob_attr *cur;
+ 	struct device *dev;
+ 	bool changed = true;
++	bool hw_changed;
+ 	bool local;
+ 
+ 	blobmsg_parse(config_policy, __BRIDGER_CONFIG_MAX, tb,
+ 		      blobmsg_data(msg), blobmsg_len(msg));
+ 
++	if ((tb[BRIDGER_CONFIG_HW_SKIP_RX] &&
++	     blobmsg_check_array(tb[BRIDGER_CONFIG_HW_SKIP_RX], BLOBMSG_TYPE_STRING) < 0) ||
++	    (tb[BRIDGER_CONFIG_HW_SKIP_TX] &&
++	     blobmsg_check_array(tb[BRIDGER_CONFIG_HW_SKIP_TX], BLOBMSG_TYPE_STRING) < 0))
++		return UBUS_STATUS_INVALID_ARGUMENT;
++
+ 	cur = tb[BRIDGER_CONFIG_BLACKLIST];
+ 	changed = !blob_attr_equal(kvlist_get(&blacklist, "config"), cur);
+ 	if (cur != NULL) {
+@@ -191,6 +234,13 @@ bridger_set_config(struct ubus_context *ctx, struct ubus_object *obj,
+ 				device_clear_flows(dev);
+ 	}
+ 
++	/* Offloading is decided when a flow is created */
++	hw_changed = bridger_hw_skip_set("rx", tb[BRIDGER_CONFIG_HW_SKIP_RX]);
++	hw_changed |= bridger_hw_skip_set("tx", tb[BRIDGER_CONFIG_HW_SKIP_TX]);
++	if (hw_changed)
++		avl_for_each_element(&devices, dev, node)
++			device_clear_flows(dev);
++
+ 	if (changed)
+ 		bridger_blacklist_update();
+ 
+diff --git a/ubus.h b/ubus.h
+index 8c28b24..9f7e05c 100644
+--- a/ubus.h
++++ b/ubus.h
+@@ -10,6 +10,7 @@ int bridger_ubus_init(void);
+ void bridger_ubus_stop(void);
+ bool bridger_ubus_dev_blacklisted(struct device *dev);
+ bool bridger_ubus_dev_name_blacklisted(struct device *dev);
++bool bridger_ubus_dev_hw_skip(struct device *dev, bool rx);
+ #else
+ static inline int bridger_ubus_init(void)
+ {
+@@ -22,6 +23,10 @@ static inline bool bridger_ubus_dev_blacklisted(struct device *dev)
+ {
+ 	return false;
+ }
++static inline bool bridger_ubus_dev_hw_skip(struct device *dev, bool rx)
++{
++	return false;
++}
+ static inline bool bridger_ubus_dev_name_blacklisted(struct device *dev)
+ {
+ 	return false;
